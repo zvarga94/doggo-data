@@ -7,7 +7,6 @@ license = "MIT"
 authors = [{ name = "Zsolt Varga", email = "zsoltvarga94@gmail.com" }]
 requires-python = ">=3.11"
 dependencies = [
-    "httpx>=0.28",
     "playwright>=1.49",
 ]
 

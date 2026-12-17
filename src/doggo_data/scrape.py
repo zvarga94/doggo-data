@@ -1,6 +1,8 @@
 """Scrape adopted dogs from the Tappancs archive into data/dogs_data_raw.json.
 
-Pages are rendered in a headless browser (Playwright) and read with innerText, so
+The site sits behind a Cloudflare "Just a moment..." JavaScript check, so plain
+HTTP requests get a 403: pages are rendered in a real browser (Playwright),
+visible by default, and read with innerText, so
 the panel texts keep the "label\\nvalue" line layout that clean.py parses.
 Already scraped dogs are skipped, so re-running only fetches new ones.
 """
@@ -13,8 +15,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import httpx
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import APIRequestContext, Page, sync_playwright
 
 from doggo_data import DATA_DIR
 
@@ -32,7 +33,7 @@ PANELS = {
     "table": "#block-views-block-workflow-block-1 > div > div > div > div",
 }
 GALLERY_IMAGES = '[id^="slick-media-"][id*="slide-full-width-colorbox-1"] > div img'
-WAIT_MS = 10_000
+WAIT_MS = 30_000  # generous: the first load includes the Cloudflare check
 DELAY_SECONDS = 2  # pause between dog pages, to be polite to the shelter's site
 
 
@@ -65,24 +66,25 @@ def text_or_none(page: Page, selector: str) -> str | None:
     return element.inner_text()
 
 
-def download_images(urls: list[str], folder: Path, client: httpx.Client) -> list[str]:
+def download_images(
+    urls: list[str], folder: Path, request: APIRequestContext
+) -> list[str]:
+    """Save images via the browser's own session, so Cloudflare cookies apply."""
     folder.mkdir(parents=True, exist_ok=True)
     downloaded = []
     for url in urls:
         target = folder / Path(urlparse(url).path).name
         if not target.exists():
-            try:
-                response = client.get(url)
-                response.raise_for_status()
-            except httpx.HTTPError as error:
-                logger.warning("Image download failed for %s: %s", url, error)
+            response = request.get(url)
+            if not response.ok:
+                logger.warning("Image download failed (%s): %s", response.status, url)
                 continue
-            target.write_bytes(response.content)
+            target.write_bytes(response.body())
         downloaded.append(url)
     return downloaded
 
 
-def scrape_dog(page: Page, url: str, client: httpx.Client, image_dir: Path) -> dict:
+def scrape_dog(page: Page, url: str, image_dir: Path) -> dict:
     logger.info("Scraping %s", url)
     page.goto(url)
     page.locator("#bootstrap-panel").wait_for(timeout=WAIT_MS)
@@ -93,24 +95,23 @@ def scrape_dog(page: Page, url: str, client: httpx.Client, image_dir: Path) -> d
     )
     uid = dog_uid(url)
     dog["downloaded_urls"] = download_images(
-        list(dict.fromkeys(filter(None, image_urls))), image_dir / uid, client
+        list(dict.fromkeys(filter(None, image_urls))), image_dir / uid, page.request
     )
     dog["uid"] = uid
     dog["page_url"] = url
     return dog
 
 
-def scrape(data_dir: Path, headed: bool = False, max_pages: int | None = None) -> None:
+def scrape(
+    data_dir: Path, headless: bool = False, max_pages: int | None = None
+) -> None:
     raw_path = data_dir / "dogs_data_raw.json"
     dogs = json.loads(raw_path.read_text("utf-8")) if raw_path.exists() else []
     seen = {dog["page_url"] for dog in dogs}
     logger.info("Loaded %d already scraped dogs", len(dogs))
 
-    with (
-        sync_playwright() as playwright,
-        httpx.Client(timeout=10, follow_redirects=True) as client,
-    ):
-        browser = playwright.chromium.launch(headless=not headed)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=headless)
         page = browser.new_page()
 
         page.goto(f"{ARCHIVE_URL}?page=0")
@@ -129,7 +130,7 @@ def scrape(data_dir: Path, headed: bool = False, max_pages: int | None = None) -
 
             for link in new_links:
                 try:
-                    dogs.append(scrape_dog(page, link, client, data_dir / "images"))
+                    dogs.append(scrape_dog(page, link, data_dir / "images"))
                     seen.add(link)
                 except Exception:  # one broken page must not stop the whole run
                     logger.exception("Failed to scrape %s", link)
@@ -147,11 +148,15 @@ def scrape(data_dir: Path, headed: bool = False, max_pages: int | None = None) -
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
-    parser.add_argument("--headed", action="store_true", help="show the browser")
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="hide the browser (Cloudflare may block headless browsers)",
+    )
     parser.add_argument("--max-pages", type=int, help="only scrape this many pages")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    scrape(args.data_dir, headed=args.headed, max_pages=args.max_pages)
+    scrape(args.data_dir, headless=args.headless, max_pages=args.max_pages)
 
 
 if __name__ == "__main__":

@@ -23,8 +23,10 @@ uv run pytest           # tests
 ```
 
 `doggo-scrape` skips dogs that are already in the raw file, so re-running it only
-fetches new ones. Useful flags: `--max-pages 1` for a quick try, `--headed` to
-watch the browser. Photos go to `data/images/<uid>/` (not committed).
+fetches new ones. Useful flags: `--max-pages 1` for a quick try, `--headless` to
+hide the browser. The site is behind Cloudflare's JavaScript check, which is why
+the scraper drives a real browser instead of plain HTTP requests; a visible
+browser is the default because headless ones are more likely to be blocked. Photos go to `data/images/<uid>/` (not committed).
 
 ## Data
 
