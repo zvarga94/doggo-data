@@ -17,7 +17,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from playwright.sync_api import APIRequestContext, Page, sync_playwright
+from playwright.sync_api import (
+    APIRequestContext,
+    Page,
+    sync_playwright,
+)
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from doggo_data import DB_PATH, db
 
@@ -115,7 +120,14 @@ def scrape(db_path: Path, headless: bool = False, max_pages: int | None = None) 
         page = browser.new_page()
 
         page.goto(f"{ARCHIVE_URL}?page=0")
-        page.locator(DOG_LIST).wait_for(timeout=WAIT_MS)
+        try:
+            page.locator(DOG_LIST).wait_for(timeout=WAIT_MS)
+        except PlaywrightTimeout:
+            raise SystemExit(
+                f"The archive did not load (page title: {page.title()!r}). If that is "
+                "Cloudflare's 'Just a moment...', its bot check did not pass: run "
+                "without --headless, from a home connection rather than a server."
+            ) from None
         last_page = last_page_index(page)
         if max_pages is not None:
             last_page = min(last_page, max_pages - 1)

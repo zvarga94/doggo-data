@@ -40,6 +40,7 @@ sqlite3 data/dogs.db "SELECT breed, count(*) FROM dogs GROUP BY breed ORDER BY 2
 
 ```python
 import sqlite3, pandas as pd
+
 dogs = pd.read_sql("SELECT * FROM dogs", sqlite3.connect("data/dogs.db"))
 ```
 
