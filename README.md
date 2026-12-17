@@ -27,12 +27,12 @@ as soon as it is scraped, so an interrupted run loses nothing. Useful flags:
 `--max-pages 1` for a quick try, `--headless` to hide the browser. The site is
 behind Cloudflare's JavaScript check, which is why the scraper drives a real
 browser instead of plain HTTP requests; a visible browser is the default because
-headless ones are more likely to be blocked. Photos go to `data/images/<uid>/`
-(not committed).
+headless ones are more likely to be blocked. Photos go to `data/images/<uid>/`.
 
 ## Data
 
-Everything is in one SQLite file, `data/dogs.db`:
+Everything is in one SQLite file, `data/dogs.db`. The `data/` folder is not
+committed: run `doggo-scrape` and `doggo-clean` to build it locally.
 
 ```bash
 sqlite3 data/dogs.db "SELECT breed, count(*) FROM dogs GROUP BY breed ORDER BY 2 DESC"
@@ -69,9 +69,3 @@ the old JSON files).
 
 A value missing from a dog's page is `NULL`. A value without an English
 translation is kept in Hungarian and logged as a warning when cleaning.
-
-To see readable diffs of the database in git, run once:
-
-```bash
-git config diff.sqlite3.textconv "sqlite3 -batch -readonly \$1 .dump"
-```

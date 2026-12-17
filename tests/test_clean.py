@@ -113,7 +113,8 @@ def test_parse_hu_date():
     assert parse_hu_date("valamikor") is None
 
 
-def test_committed_raw_data_cleans_without_warnings(caplog):
+@pytest.mark.skipif(not DB_PATH.exists(), reason="no local data/dogs.db yet")
+def test_local_raw_data_cleans_without_warnings(caplog):
     """Every value in the scraped data has a translation and a valid format."""
     with closing(db.connect(DB_PATH)) as conn:
         raw_dogs = db.load_raw_dogs(conn)
