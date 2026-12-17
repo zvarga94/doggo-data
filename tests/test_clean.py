@@ -1,9 +1,9 @@
-import json
 import logging
+from contextlib import closing
 
 import pytest
 
-from doggo_data import DATA_DIR
+from doggo_data import DB_PATH, db
 from doggo_data.clean import (
     clean_dog,
     parse_age_years,
@@ -24,9 +24,9 @@ def raw_dog(**overrides):
         "description": "Nice dog",
         "trait": "Szín\nbarna\nSzőr\nrövid",
         "behavior": "Javasolt tartás\nlakásban\nEmbereket szereti\nigen",
-        "table": "Dátum Állapot Megjegyzés\n"
+        "status_table": "Dátum Állapot Megjegyzés\n"
         "2024-09-19 Gazdit keres\n2024-10-28 Gazdira talált",
-        "downloaded_urls": ["https://example.org/a.jpg"],
+        "image_urls": ["https://example.org/a.jpg"],
     }
     return dog | overrides
 
@@ -75,7 +75,7 @@ def test_repeated_statuses_keep_full_history():
         "Dátum Állapot Megjegyzés\n2024-01-02 Gazdit keres\n"
         "2024-02-01 Gazdira talált\n2024-03-01 Gazdit keres\n2024-04-01 Gazdira talált"
     )
-    dog = clean_dog(raw_dog(table=table))
+    dog = clean_dog(raw_dog(status_table=table))
     assert len(dog["status_history"]) == 4
     assert dog["listed_date"] == "2024-01-02"
     assert dog["adopted_date"] == "2024-04-01"
@@ -115,7 +115,9 @@ def test_parse_hu_date():
 
 def test_committed_raw_data_cleans_without_warnings(caplog):
     """Every value in the scraped data has a translation and a valid format."""
-    raw_dogs = json.loads((DATA_DIR / "dogs_data_raw.json").read_text("utf-8"))
+    with closing(db.connect(DB_PATH)) as conn:
+        raw_dogs = db.load_raw_dogs(conn)
+    assert raw_dogs
     with caplog.at_level(logging.WARNING):
         dogs = [clean_dog(raw) for raw in raw_dogs]
     assert caplog.records == []

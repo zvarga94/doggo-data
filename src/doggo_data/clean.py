@@ -1,13 +1,14 @@
-"""Turn the raw scraped dog pages into a clean, English, typed JSON dataset."""
+"""Turn the raw scraped dog pages into clean, English, typed tables (dogs,
+status_history) in the SQLite database."""
 
 import argparse
-import json
 import logging
 import re
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
-from doggo_data import DATA_DIR
+from doggo_data import DB_PATH, db
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +195,7 @@ def clean_dog(raw: dict) -> dict:
                 field, parse = FIELDS[label]
                 dog[field] = parse(value)
 
-    history = parse_status_history(raw.get("table") or "")
+    history = parse_status_history(raw.get("status_table") or "")
     dates = {
         s: [h["date"] for h in history if h["status"] == s] for s in STATUSES.values()
     }
@@ -203,28 +204,24 @@ def clean_dog(raw: dict) -> dict:
     dog["status_history"] = history
 
     dog["description"] = raw.get("description")
-    dog["image_urls"] = raw.get("downloaded_urls", [])
+    dog["image_urls"] = raw.get("image_urls", [])
     return dog
 
 
-def clean_file(raw_path: Path, clean_path: Path) -> list[dict]:
-    raw_dogs = json.loads(raw_path.read_text(encoding="utf-8"))
-    dogs = [clean_dog(raw) for raw in raw_dogs]
-    clean_path.write_text(
-        json.dumps(dogs, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    logger.info("Wrote %d dogs to %s", len(dogs), clean_path)
+def clean_db(db_path: Path) -> list[dict]:
+    with closing(db.connect(db_path)) as conn:
+        dogs = [clean_dog(raw) for raw in db.load_raw_dogs(conn)]
+        db.replace_clean_dogs(conn, dogs)
+    logger.info("Cleaned %d dogs into %s", len(dogs), db_path)
     return dogs
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    parser.add_argument("--db", type=Path, default=DB_PATH, help="SQLite file")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    clean_file(
-        args.data_dir / "dogs_data_raw.json", args.data_dir / "dogs_data_clean.json"
-    )
+    clean_db(args.db)
 
 
 if __name__ == "__main__":

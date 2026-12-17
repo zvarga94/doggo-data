@@ -1,4 +1,5 @@
-"""Scrape adopted dogs from the Tappancs archive into data/dogs_data_raw.json.
+"""Scrape adopted dogs from the Tappancs archive into the raw_dogs table of
+data/dogs.db, and their photos into data/images/<uid>/.
 
 The site sits behind a Cloudflare "Just a moment..." JavaScript check, so plain
 HTTP requests get a 403: pages are rendered in a real browser (Playwright),
@@ -9,15 +10,16 @@ Already scraped dogs are skipped, so re-running only fetches new ones.
 
 import argparse
 import hashlib
-import json
 import logging
 import time
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import APIRequestContext, Page, sync_playwright
 
-from doggo_data import DATA_DIR
+from doggo_data import DB_PATH, db
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +32,7 @@ PANELS = {
     "description": "#bootstrap-panel--2 > div:nth-of-type(2)",
     "trait": "#bootstrap-panel--3 > div:nth-of-type(2)",
     "behavior": "#bootstrap-panel--4 > div:nth-of-type(2)",
-    "table": "#block-views-block-workflow-block-1 > div > div > div > div",
+    "status_table": "#block-views-block-workflow-block-1 > div > div > div > div",
 }
 GALLERY_IMAGES = '[id^="slick-media-"][id*="slide-full-width-colorbox-1"] > div img'
 WAIT_MS = 30_000  # generous: the first load includes the Cloudflare check
@@ -94,23 +96,21 @@ def scrape_dog(page: Page, url: str, image_dir: Path) -> dict:
         "images => images.map(img => img.src)"
     )
     uid = dog_uid(url)
-    dog["downloaded_urls"] = download_images(
+    dog["image_urls"] = download_images(
         list(dict.fromkeys(filter(None, image_urls))), image_dir / uid, page.request
     )
     dog["uid"] = uid
     dog["page_url"] = url
+    dog["scraped_at"] = datetime.now(UTC).isoformat(timespec="seconds")
     return dog
 
 
-def scrape(
-    data_dir: Path, headless: bool = False, max_pages: int | None = None
-) -> None:
-    raw_path = data_dir / "dogs_data_raw.json"
-    dogs = json.loads(raw_path.read_text("utf-8")) if raw_path.exists() else []
-    seen = {dog["page_url"] for dog in dogs}
-    logger.info("Loaded %d already scraped dogs", len(dogs))
-
-    with sync_playwright() as playwright:
+def scrape(db_path: Path, headless: bool = False, max_pages: int | None = None) -> None:
+    image_dir = db_path.parent / "images"
+    with closing(db.connect(db_path)) as conn, sync_playwright() as playwright:
+        seen = db.scraped_urls(conn)
+        logger.info("%d dogs already in %s", len(seen), db_path)
+        new_count = 0
         browser = playwright.chromium.launch(headless=headless)
         page = browser.new_page()
 
@@ -130,24 +130,21 @@ def scrape(
 
             for link in new_links:
                 try:
-                    dogs.append(scrape_dog(page, link, data_dir / "images"))
+                    # Saved and committed per dog, so an interrupted run keeps them.
+                    db.save_raw_dog(conn, scrape_dog(page, link, image_dir))
                     seen.add(link)
+                    new_count += 1
                 except Exception:  # one broken page must not stop the whole run
                     logger.exception("Failed to scrape %s", link)
                 time.sleep(DELAY_SECONDS)
 
-            # Save after every archive page, so an interrupted run keeps its progress.
-            raw_path.write_text(
-                json.dumps(dogs, ensure_ascii=False, indent=4) + "\n", encoding="utf-8"
-            )
-
         browser.close()
-    logger.info("Saved %d dogs to %s", len(dogs), raw_path)
+    logger.info("Added %d new dogs to %s", new_count, db_path)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    parser.add_argument("--db", type=Path, default=DB_PATH, help="SQLite file")
     parser.add_argument(
         "--headless",
         action="store_true",
@@ -156,7 +153,7 @@ def main() -> None:
     parser.add_argument("--max-pages", type=int, help="only scrape this many pages")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    scrape(args.data_dir, headless=args.headless, max_pages=args.max_pages)
+    scrape(args.db, headless=args.headless, max_pages=args.max_pages)
 
 
 if __name__ == "__main__":

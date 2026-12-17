@@ -78,7 +78,7 @@ def test_dog_page_text_feeds_the_cleaner(page):
         "https://example.org/b.jpg",
     ]
 
-    dog = clean_dog(raw | {"uid": "x", "page_url": "u", "downloaded_urls": []})
+    dog = clean_dog(raw | {"uid": "x", "page_url": "u"})
     assert dog["breed"] == "dachshund mix"
     assert dog["gender"] == "male"
     assert dog["color"] == "fawn"

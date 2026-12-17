@@ -1,4 +1,5 @@
 from pathlib import Path
 
-# <repo>/data — where the scraper writes and the cleaner reads.
+# <repo>/data — the SQLite database and downloaded photos live here.
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+DB_PATH = DATA_DIR / "dogs.db"
