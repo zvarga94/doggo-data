@@ -6,26 +6,35 @@ from pathlib import Path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_dogs (
-    uid          TEXT PRIMARY KEY,
-    page_url     TEXT NOT NULL UNIQUE,
-    data         TEXT,
-    description  TEXT,
-    trait        TEXT,
-    behavior     TEXT,
-    status_table TEXT,
-    image_urls   TEXT NOT NULL DEFAULT '[]',  -- JSON list of downloaded photo URLs
-    scraped_at   TEXT                         -- UTC ISO timestamp, NULL if imported
+    nid             INTEGER PRIMARY KEY,  -- the site's node id, stable across sections
+    page_url        TEXT NOT NULL,
+    section         TEXT NOT NULL,        -- adopted / adoptable / deceased / resident
+    name            TEXT,
+    fields          TEXT NOT NULL,        -- JSON {Hungarian label: value}
+    description     TEXT,
+    owner_candidate INTEGER NOT NULL,     -- "Van gazdijelöltje" note shown: 1 / 0
+    status_history  TEXT NOT NULL,        -- JSON [{time, status, comment}]
+    image_urls      TEXT NOT NULL,        -- JSON list of photo URLs
+    html            TEXT,                 -- the dog's article, to re-parse later
+    scraped_at      TEXT NOT NULL         -- UTC ISO timestamp
 );
 
 CREATE TABLE IF NOT EXISTS dogs (
-    uid                       TEXT PRIMARY KEY REFERENCES raw_dogs (uid),
+    nid                       INTEGER PRIMARY KEY REFERENCES raw_dogs (nid),
+    name                      TEXT,
     page_url                  TEXT NOT NULL,
+    section                   TEXT NOT NULL,
+    status                    TEXT,
     admission_date            TEXT,
     adoptable_date            TEXT,
+    listed_date               TEXT,
+    adopted_date              TEXT,
     breed                     TEXT,
-    age_years                 REAL,
+    mixed                     INTEGER,  -- booleans: 1 / 0 / NULL
+    age_years                 REAL,     -- age on scraped_at, not at admission
+    estimated_birth_date      TEXT,
     gender                    TEXT,
-    neutered                  INTEGER,  -- booleans: 1 / 0 / NULL
+    neutered                  INTEGER,
     size                      TEXT,
     color                     TEXT,
     coat                      TEXT,
@@ -36,24 +45,26 @@ CREATE TABLE IF NOT EXISTS dogs (
     friendly_with_female_dogs INTEGER,
     friendly_with_cats        INTEGER,
     heartworm_test            TEXT,
-    listed_date               TEXT,
-    adopted_date              TEXT,
+    owner_candidate           INTEGER,
     description               TEXT,
-    image_urls                TEXT NOT NULL DEFAULT '[]'
+    image_urls                TEXT NOT NULL DEFAULT '[]',
+    scraped_at                TEXT
 );
 
 CREATE TABLE IF NOT EXISTS status_history (
-    uid    TEXT NOT NULL REFERENCES dogs (uid) ON DELETE CASCADE,
-    date   TEXT NOT NULL,
-    status TEXT NOT NULL
+    nid     INTEGER NOT NULL REFERENCES dogs (nid) ON DELETE CASCADE,
+    time    TEXT NOT NULL,  -- ISO timestamp with the site's UTC offset
+    status  TEXT NOT NULL,
+    comment TEXT
 );
-CREATE INDEX IF NOT EXISTS status_history_uid ON status_history (uid);
+CREATE INDEX IF NOT EXISTS status_history_nid ON status_history (nid);
 """
 
 RAW_COLUMNS = (
-    "uid", "page_url", "data", "description", "trait", "behavior",
-    "status_table", "image_urls", "scraped_at",
+    "nid", "page_url", "section", "name", "fields", "description",
+    "owner_candidate", "status_history", "image_urls", "html", "scraped_at",
 )  # fmt: skip
+JSON_COLUMNS = ("fields", "status_history", "image_urls")
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -61,18 +72,45 @@ def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    _drop_old_empty_schema(conn)
     conn.executescript(SCHEMA)
     return conn
 
 
-def scraped_urls(conn: sqlite3.Connection) -> set[str]:
-    return {row["page_url"] for row in conn.execute("SELECT page_url FROM raw_dogs")}
+def _drop_old_empty_schema(conn: sqlite3.Connection) -> None:
+    """The first SQLite layout keyed dogs by a URL hash ("uid"). Replace it if it
+    holds no data; refuse to touch it otherwise."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(raw_dogs)")}
+    if "uid" not in columns:
+        return
+    if conn.execute("SELECT count(*) FROM raw_dogs").fetchone()[0]:
+        raise SystemExit(
+            "This database uses the old layout and has data in it: move it aside "
+            "and scrape again into a new one."
+        )
+    with conn:
+        conn.executescript(
+            "DROP TABLE IF EXISTS status_history; DROP TABLE IF EXISTS dogs; "
+            "DROP TABLE IF EXISTS raw_dogs;"
+        )
+
+
+def final_urls(conn: sqlite3.Connection, sections: set[str]) -> set[str]:
+    """Page URLs of scraped dogs whose section won't change any more."""
+    marks = ", ".join("?" * len(sections))
+    rows = conn.execute(
+        f"SELECT page_url FROM raw_dogs WHERE section IN ({marks})", sorted(sections)
+    )
+    return {row["page_url"] for row in rows}
 
 
 def save_raw_dog(conn: sqlite3.Connection, dog: dict) -> None:
     """Insert or update one scraped dog and commit right away."""
     row = {column: dog.get(column) for column in RAW_COLUMNS}
-    row["image_urls"] = json.dumps(dog.get("image_urls", []), ensure_ascii=False)
+    for column in JSON_COLUMNS:
+        row[column] = json.dumps(dog.get(column) or [], ensure_ascii=False)
+    row["fields"] = json.dumps(dog.get("fields") or {}, ensure_ascii=False)
+    row["owner_candidate"] = int(bool(dog.get("owner_candidate")))
     columns = ", ".join(RAW_COLUMNS)
     placeholders = ", ".join(f":{column}" for column in RAW_COLUMNS)
     with conn:
@@ -83,9 +121,11 @@ def save_raw_dog(conn: sqlite3.Connection, dog: dict) -> None:
 
 def load_raw_dogs(conn: sqlite3.Connection) -> list[dict]:
     dogs = []
-    for row in conn.execute("SELECT * FROM raw_dogs ORDER BY rowid"):
+    for row in conn.execute("SELECT * FROM raw_dogs ORDER BY nid"):
         dog = dict(row)
-        dog["image_urls"] = json.loads(dog["image_urls"])
+        for column in JSON_COLUMNS:
+            dog[column] = json.loads(dog[column])
+        dog["owner_candidate"] = bool(dog["owner_candidate"])
         dogs.append(dog)
     return dogs
 
@@ -101,6 +141,10 @@ def replace_clean_dogs(conn: sqlite3.Connection, dogs: list[dict]) -> None:
             placeholders = ", ".join(f":{column}" for column in row)
             conn.execute(f"INSERT INTO dogs ({columns}) VALUES ({placeholders})", row)
             conn.executemany(
-                "INSERT INTO status_history (uid, date, status) VALUES (?, ?, ?)",
-                [(dog["uid"], h["date"], h["status"]) for h in dog["status_history"]],
+                "INSERT INTO status_history (nid, time, status, comment) "
+                "VALUES (?, ?, ?, ?)",
+                [
+                    (dog["nid"], h["time"], h["status"], h["comment"])
+                    for h in dog["status_history"]
+                ],
             )

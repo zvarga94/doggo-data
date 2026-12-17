@@ -5,85 +5,99 @@ import pytest
 
 from doggo_data import DB_PATH, db
 from doggo_data.clean import (
+    breed_label,
     clean_dog,
+    estimated_birth_date,
     parse_age_years,
-    parse_breed,
-    parse_hu_date,
-    parse_labelled_lines,
+    parse_breeds,
+    parse_iso_date,
     parse_status_history,
 )
 
 
 def raw_dog(**overrides):
+    """A raw dog as scrape.py stores it (labels and values as on the page)."""
     dog = {
-        "uid": "abc12345",
+        "nid": 4296,
         "page_url": "https://example.org/dog",
-        "data": "Státusz\nGazdira talált\nBefogadás dátuma\n2024. július 19.\n"
-        "Elvihető (előreláthatóan)\n2024. november 18. után bármikor\n"
-        "Kutya fajtája\nkeverék\nKora\n7 hónapos\nIvar\nszuka",
+        "section": "adopted",
+        "name": "Móka",
+        "fields": {
+            "Státusz": "Gazdira talált",
+            "Befogadás dátuma": "2026-10-03T12:00:00Z",
+            "Elvihető (előreláthatóan)": "2027-01-01T12:00:00Z",
+            "Keverék": "keverék",
+            "Kora": "4 hónapos",
+            "Ivar": "szuka",
+            "Szín": "barna",
+            "Szőr": "rövid",
+            "Javasolt tartás": "lakásban",
+            "Embereket szereti": "igen",
+        },
         "description": "Nice dog",
-        "trait": "Szín\nbarna\nSzőr\nrövid",
-        "behavior": "Javasolt tartás\nlakásban\nEmbereket szereti\nigen",
-        "status_table": "Dátum Állapot Megjegyzés\n"
-        "2024-09-19 Gazdit keres\n2024-10-28 Gazdira talált",
+        "owner_candidate": False,
+        "status_history": [
+            {"time": "2026-12-07T10:00:00+01:00", "status": "Gazdira talált"},
+            {"time": "2026-11-02T09:00:00+01:00", "status": "Gazdit keres"},
+        ],
         "image_urls": ["https://example.org/a.jpg"],
+        "scraped_at": "2026-12-17T21:00:00+00:00",
     }
     return dog | overrides
 
 
 def test_clean_dog_full_record():
     dog = clean_dog(raw_dog())
-    assert dog["admission_date"] == "2024-07-19"
-    assert dog["adoptable_date"] == "2024-11-18"
+    assert dog["nid"] == 4296
+    assert dog["name"] == "Móka"
+    assert dog["section"] == "adopted"
+    assert dog["status"] == "found_owner"
+    assert dog["admission_date"] == "2026-10-03"
+    assert dog["adoptable_date"] == "2027-01-01"
     assert dog["breed"] == "mixed breed"
-    assert dog["age_years"] == 0.58
+    assert dog["mixed"] is True
+    assert dog["age_years"] == 0.33
+    assert dog["estimated_birth_date"] == "2026-08-18"
     assert dog["gender"] == "female"
     assert dog["color"] == "brown"
     assert dog["coat"] == "short"
     assert dog["recommended_environment"] == "apartment"
     assert dog["people_friendly"] is True
-    assert dog["listed_date"] == "2024-09-19"
-    assert dog["adopted_date"] == "2024-10-28"
+    assert dog["listed_date"] == "2026-11-02"
+    assert dog["adopted_date"] == "2026-12-07"
+    assert dog["owner_candidate"] is False
     assert dog["image_urls"] == ["https://example.org/a.jpg"]
     assert dog["neutered"] is None  # missing on the page
 
 
-def test_value_containing_a_label_does_not_shift_fields():
-    # Regression: "zsemleszín" contains the label "Szín"; the old regex split on it
-    # and pushed every following value into the wrong field.
-    trait = (
-        "Ivartalanított\nigen\nMéret\nközepes (10-25 kg)\nSzín\nzsemleszín\n"
-        "Szőr\nszálkás\nSzívféregteszt\nnegatív"
-    )
-    dog = clean_dog(raw_dog(trait=trait))
-    assert dog["color"] == "fawn"
-    assert dog["coat"] == "wire"
-    assert dog["heartworm_test"] == "negative"
-    assert dog["size"] == "medium (10-25 kg)"
-    assert dog["neutered"] is True
-
-
-def test_multiline_value_is_joined():
-    assert parse_labelled_lines("Kutya fajtája\ntacskó\nkeverék\nKora\n2 éves") == {
-        "Kutya fajtája": "tacskó keverék",
-        "Kora": "2 éves",
-    }
+def test_unknown_label_is_logged_and_ignored(caplog):
+    fields = raw_dog()["fields"] | {"Új mező": "x"}
+    with caplog.at_level(logging.WARNING):
+        dog = clean_dog(raw_dog(fields=fields))
+    assert "Új mező" in caplog.text
+    assert "Új mező" not in dog
 
 
 def test_repeated_statuses_keep_full_history():
-    table = (
-        "Dátum Állapot Megjegyzés\n2024-01-02 Gazdit keres\n"
-        "2024-02-01 Gazdira talált\n2024-03-01 Gazdit keres\n2024-04-01 Gazdira talált"
-    )
-    dog = clean_dog(raw_dog(status_table=table))
+    rows = [
+        {"time": f"2024-0{month}-01T10:00:00+01:00", "status": status}
+        for month, status in enumerate(
+            ["Gazdit keres", "Gazdira talált", "Gazdit keres", "Gazdira talált"], 1
+        )
+    ]
+    dog = clean_dog(raw_dog(status_history=rows))
     assert len(dog["status_history"]) == 4
-    assert dog["listed_date"] == "2024-01-02"
+    assert dog["listed_date"] == "2024-01-01"
     assert dog["adopted_date"] == "2024-04-01"
 
 
-def test_status_history_is_sorted():
+def test_status_history_is_sorted_and_skips_empty_rows():
     history = parse_status_history(
-        "h\n2024-02-01 Gazdira talált\n2024-01-01 Gazdit keres"
+        [
+            {"time": "2024-02-01T10:00:00+01:00", "status": "Gazdira talált"},
+            {"time": None, "status": None},
+            {"time": "2024-01-01T10:00:00+01:00", "status": "Gazdit keres"},
+        ]
     )
     assert [h["status"] for h in history] == ["looking_for_owner", "found_owner"]
 
@@ -97,29 +111,46 @@ def test_parse_age_years(text, expected):
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("breed", "mixed", "expected"),
     [
-        ("keverék", "mixed breed"),
-        ("tacskó keverék", "dachshund mix"),
-        ("leonbergi", "Leonberger"),
+        (None, True, "mixed breed"),
+        ("dachshund", True, "dachshund mix"),
+        ("puli", None, "puli"),
+        (None, None, None),
     ],
 )
-def test_parse_breed(text, expected):
-    assert parse_breed(text) == expected
+def test_breed_label(breed, mixed, expected):
+    assert breed_label(breed, mixed) == expected
 
 
-def test_parse_hu_date():
-    assert parse_hu_date("2025. január 3. után bármikor") == "2025-01-03"
-    assert parse_hu_date("valamikor") is None
+def test_parse_breeds():
+    assert parse_breeds("komondor; labrador retriever") == (
+        "komondor / labrador retriever"
+    )
 
 
-@pytest.mark.skipif(not DB_PATH.exists(), reason="no local data/dogs.db yet")
+def test_parse_iso_date():
+    assert parse_iso_date("2027-02-14T12:00:00Z") == "2027-02-14"
+    assert parse_iso_date("2027. február 14.") is None
+
+
+def test_estimated_birth_date():
+    assert estimated_birth_date(1.0, "2026-12-17T21:00:00+00:00") == "2025-12-17"
+    assert estimated_birth_date(None, "2026-12-17T21:00:00+00:00") is None
+
+
+def _local_raw_dogs():
+    if not DB_PATH.exists():
+        return []
+    with closing(db.connect(DB_PATH)) as conn:
+        return db.load_raw_dogs(conn)
+
+
+@pytest.mark.skipif(not _local_raw_dogs(), reason="no scraped dogs in data/dogs.db")
 def test_local_raw_data_cleans_without_warnings(caplog):
     """Every value in the scraped data has a translation and a valid format."""
-    with closing(db.connect(DB_PATH)) as conn:
-        raw_dogs = db.load_raw_dogs(conn)
-    assert raw_dogs
+    raw_dogs = _local_raw_dogs()
     with caplog.at_level(logging.WARNING):
         dogs = [clean_dog(raw) for raw in raw_dogs]
-    assert caplog.records == []
-    assert len({d["uid"] for d in dogs}) == len(raw_dogs)
+    assert [r.getMessage() for r in caplog.records] == []
+    assert len({d["nid"] for d in dogs}) == len(raw_dogs)

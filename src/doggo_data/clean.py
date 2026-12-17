@@ -5,21 +5,12 @@ import argparse
 import logging
 import re
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from doggo_data import DB_PATH, db
 
 logger = logging.getLogger(__name__)
-
-# The raw panel texts are lines of "label" followed by one or more "value" lines.
-TEXT_FIELDS = ("data", "trait", "behavior")
-
-HU_MONTHS = {
-    "január": 1, "február": 2, "március": 3, "április": 4, "május": 5, "június": 6,
-    "július": 7, "augusztus": 8, "szeptember": 9, "október": 10, "november": 11,
-    "december": 12,
-}  # fmt: skip
 
 YES_NO = {"igen": True, "nem": False}
 
@@ -38,6 +29,10 @@ BREEDS = {
     "labrador retriever": "labrador retriever",
     "foxterrier": "fox terrier",
     "husky": "husky",
+    "magyar vizsla": "Hungarian vizsla",
+    "shar-pei": "shar pei",
+    "berni pásztor": "Bernese mountain dog",
+    "komondor": "komondor",
 }
 
 COLORS = {
@@ -76,6 +71,7 @@ SIZES = {
     "kicsi (5-10 kg)": "small (5-10 kg)",
     "közepes (10-25 kg)": "medium (10-25 kg)",
     "nagy (25-40 kg)": "large (25-40 kg)",
+    "óriás (40 kg-tól)": "giant (40 kg and up)",
 }
 
 ENVIRONMENTS = {
@@ -87,16 +83,24 @@ GENDERS = {"kan": "male", "szuka": "female"}
 
 HEARTWORM = {"negatív": "negative", "pozitív": "positive"}
 
-STATUSES = {"Gazdit keres": "looking_for_owner", "Gazdira talált": "found_owner"}
+STATUSES = {
+    "Gazdit keres": "looking_for_owner",
+    "Gazdira talált": "found_owner",
+    "In memoriam": "deceased",
+    "Örökös lakónk": "permanent_resident",
+}
+
+MIXED = {"keverék": True}
 
 
-def parse_hu_date(text: str) -> str | None:
-    """'2024. november 18. után bármikor' -> '2024-11-18'."""
-    match = re.match(r"(\d{4})\.\s*(\w+)\s+(\d{1,2})\.", text)
-    if not match or match[2] not in HU_MONTHS:
+def parse_iso_date(text: str) -> str | None:
+    """'2026-12-15T12:00:00Z' -> '2026-12-15'. Date-only fields are stored at
+    noon UTC on the site, so the date part is the shelter's local date."""
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
         logger.warning("Unparsed date: %r", text)
         return None
-    return date(int(match[1]), HU_MONTHS[match[2]], int(match[3])).isoformat()
 
 
 def parse_age_years(text: str) -> float | None:
@@ -109,15 +113,6 @@ def parse_age_years(text: str) -> float | None:
     return round(number / 12, 2) if match[2] == "hónapos" else float(number)
 
 
-def parse_breed(text: str) -> str:
-    """'keverék' -> 'mixed breed', 'tacskó keverék' -> 'dachshund mix'."""
-    if text == "keverék":
-        return "mixed breed"
-    base = text.removesuffix(" keverék")
-    breed = translate(BREEDS, base)
-    return f"{breed} mix" if base != text else breed
-
-
 def translate(table: dict, value: str):
     if value not in table:
         logger.warning("No translation for %r, keeping it as is", value)
@@ -125,15 +120,22 @@ def translate(table: dict, value: str):
     return table[value]
 
 
+def parse_breeds(text: str) -> str:
+    """'komondor; labrador retriever' -> 'komondor / labrador retriever'."""
+    return " / ".join(translate(BREEDS, part) for part in text.split("; "))
+
+
 def _translator(table: dict):
     return lambda value: translate(table, value)
 
 
-# Hungarian label -> (output field, value parser)
+# Hungarian label on the dog page -> (output field, value parser)
 FIELDS = {
-    "Befogadás dátuma": ("admission_date", parse_hu_date),
-    "Elvihető (előreláthatóan)": ("adoptable_date", parse_hu_date),
-    "Kutya fajtája": ("breed", parse_breed),
+    "Státusz": ("status", _translator(STATUSES)),
+    "Befogadás dátuma": ("admission_date", parse_iso_date),
+    "Elvihető (előreláthatóan)": ("adoptable_date", parse_iso_date),
+    "Kutya fajtája": ("breed", parse_breeds),
+    "Keverék": ("mixed", _translator(MIXED)),
     "Kora": ("age_years", parse_age_years),
     "Ivar": ("gender", _translator(GENDERS)),
     "Ivartalanított": ("neutered", _translator(YES_NO)),
@@ -148,63 +150,71 @@ FIELDS = {
     "Macskákkal barátságos": ("friendly_with_cats", _translator(YES_NO)),
     "Szívféregteszt": ("heartworm_test", _translator(HEARTWORM)),
 }
-# Present on every archived page with the same value ("found owner"), so not kept.
-IGNORED_LABELS = {"Státusz"}
 
 
-def parse_labelled_lines(text: str) -> dict[str, str]:
-    """Split 'Label\\nvalue\\nLabel\\nvalue…' into {label: value}.
-
-    A value may span several lines (they are joined with a space); a label with
-    no value line after it is left out.
-    """
-    labels = FIELDS.keys() | IGNORED_LABELS
-    result: dict[str, list[str]] = {}
-    current = None
-    for line in filter(None, (line.strip() for line in text.splitlines())):
-        if line in labels:
-            current = line
-        elif current is None:
-            logger.warning("Value without a label: %r", line)
-        else:
-            result.setdefault(current, []).append(line)
-    return {label: " ".join(lines) for label, lines in result.items()}
+def breed_label(breed: str | None, mixed: bool | None) -> str | None:
+    """Combine breed and mixed flag: 'dachshund mix', 'mixed breed', 'puli'."""
+    if mixed is True:
+        return f"{breed} mix" if breed else "mixed breed"
+    return breed
 
 
-def parse_status_history(table: str) -> list[dict]:
-    """Parse the status table ('2024-09-19 Gazdit keres' rows) after its header.
+def estimated_birth_date(age_years: float | None, scraped_at: str | None) -> str | None:
+    """The page shows the age on the day it is viewed, so birth = scrape - age.
+    Only as precise as the age: a month for puppies, a year for adults."""
+    if age_years is None or not scraped_at:
+        return None
+    scraped = date.fromisoformat(scraped_at[:10])
+    return (scraped - timedelta(days=round(age_years * 365.25))).isoformat()
 
-    Cells may be separated by spaces or tabs, depending on how the text was read.
-    """
-    history = []
-    for row in table.splitlines()[1:]:
-        if row.strip():
-            day, *words = row.split()
-            status = translate(STATUSES, " ".join(words))
-            history.append({"date": day, "status": status})
-    return sorted(history, key=lambda entry: entry["date"])
+
+def parse_status_history(rows: list[dict]) -> list[dict]:
+    history = [
+        {
+            "time": row["time"],
+            "status": translate(STATUSES, row["status"]),
+            "comment": row.get("comment"),
+        }
+        for row in rows
+        if row.get("time") and row.get("status")
+    ]
+    return sorted(history, key=lambda entry: entry["time"])
 
 
 def clean_dog(raw: dict) -> dict:
-    dog = {"uid": raw["uid"], "page_url": raw["page_url"]}
+    dog = {
+        "nid": raw["nid"],
+        "name": raw.get("name"),
+        "page_url": raw["page_url"],
+        "section": raw["section"],
+    }
     dog |= {field: None for field, _ in FIELDS.values()}
 
-    for text_field in TEXT_FIELDS:
-        for label, value in parse_labelled_lines(raw.get(text_field) or "").items():
-            if label in FIELDS:
-                field, parse = FIELDS[label]
-                dog[field] = parse(value)
+    for label, value in (raw.get("fields") or {}).items():
+        if label not in FIELDS:
+            logger.warning("Unknown field %r on %s", label, raw["page_url"])
+        elif value:
+            field, parse = FIELDS[label]
+            dog[field] = parse(value)
 
-    history = parse_status_history(raw.get("status_table") or "")
-    dates = {
-        s: [h["date"] for h in history if h["status"] == s] for s in STATUSES.values()
+    dog["breed"] = breed_label(dog["breed"], dog["mixed"])
+    dog["estimated_birth_date"] = estimated_birth_date(
+        dog["age_years"], raw.get("scraped_at")
+    )
+
+    history = parse_status_history(raw.get("status_history") or [])
+    days = {
+        s: [h["time"][:10] for h in history if h["status"] == s]
+        for s in STATUSES.values()
     }
-    dog["listed_date"] = min(dates["looking_for_owner"], default=None)
-    dog["adopted_date"] = max(dates["found_owner"], default=None)
+    dog["listed_date"] = min(days["looking_for_owner"], default=None)
+    dog["adopted_date"] = max(days["found_owner"], default=None)
     dog["status_history"] = history
 
+    dog["owner_candidate"] = raw.get("owner_candidate")
     dog["description"] = raw.get("description")
     dog["image_urls"] = raw.get("image_urls", [])
+    dog["scraped_at"] = raw.get("scraped_at")
     return dog
 
 
